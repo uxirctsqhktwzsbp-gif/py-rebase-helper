@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rebase Helper</title>
+  <link rel="stylesheet" href="/review-editor.css" />
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Rebase Helper</h1>
+      <div class="status" id="subtitle">Loading conflict state…</div>
+    </div>
+    <button id="exitBtn">Close without applying</button>
+  </header>
+  <main>
+    <div class="left">
+      <section class="meta" id="meta"></section>
+      <section id="conflicts"></section>
+      <section class="actions">
+        <div>
+          <div id="count" class="status">0 selected</div>
+          <div id="message" class="status"></div>
+        </div>
+        <div class="action-buttons single-action">
+          <div class="action-help">Applies selected resolutions, stages resolved files, then runs <code>git rebase --continue</code>.</div>
+          <button id="continueBtn" class="primary">Continue</button>
+        </div>
+      </section>
+    </div>
+    <aside class="history">
+      <h2>Rebase checkpoints</h2>
+      <div id="history"><div class="history-empty">Loading checkpoints…</div></div>
+    </aside>
+  </main>
+<script>
+const state = { conflicts: [], decisions: {}, suggestions: {}, history: [], checkpoints: [], progress: null, step: 1, canContinue: false };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const API_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+
+function apiFetch(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (API_TOKEN) headers['X-Rebase-Helper-Token'] = API_TOKEN;
+  return fetch(path, { ...options, headers });
+}
+
+function setMessage(text, cls = 'status') {
+  const el = document.getElementById('message');
+  el.className = cls;
+  el.textContent = text;
+}
+
+function addHistory(text, type = 'success', title) {
+  state.history.unshift({ text, type, title: title || `Step ${state.step}`, time: new Date().toLocaleTimeString() });
+  renderHistory();
+}
+
+function renderHistory() {
+  const root = document.getElementById('history');
+  if (state.checkpoints.length === 0) {
+    root.innerHTML = '<div class="history-empty">No checkpoints yet. Rebase Helper creates Git-backed checkpoints at rebase step boundaries.</div>';
+    return;
+  }
+  root.innerHTML = `<div class="stepper">${state.checkpoints.map(cp => `
+    <div class="step ${cp.current ? 'current' : ''} ${cp.complete ? 'complete' : ''}">
+      <div class="step-row">
+        <div class="step-label">${esc(cp.label || `Step ${cp.step}/${cp.totalSteps}`)}</div>
+        <button class="rewind-btn" data-rewind-step="${esc(cp.step)}" ${cp.rewindable ? '' : 'disabled'} title="Rewind to this checkpoint">↩</button>
+      </div>
+      <div class="step-subject">${esc(cp.subject || cp.head || 'checkpoint')}</div>
+      <div class="step-meta">${esc(cp.branch || 'unknown branch')} · ${esc((cp.head || '').slice(0, 12))} · ${esc(new Date(cp.createdAt).toLocaleTimeString())}</div>
+    </div>`).join('')}</div>`;
+}
+
+async function loadCheckpoints() {
+  try {
+    const res = await apiFetch('/api/rebase-checkpoints');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load checkpoints');
+    state.checkpoints = data.checkpoints || [];
+    state.progress = data.progress || state.progress;
+    renderHistory();
+  } catch (err) {
+    document.getElementById('history').innerHTML = `<div class="history-empty error">${esc(err.message)}</div>`;
+  }
+}
+
+async function rewind(step) {
+  if (!confirm(`Rewind to checkpoint step ${step}? This experimental action uses Git-backed replay/reset and should be tested on throwaway branches first.`)) return;
+  setMessage(`Rewinding to step ${step}…`);
+  for (const btn of document.querySelectorAll('button')) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/rebase/rewind', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ step: Number(step) }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Rewind failed');
+    setMessage(data.message || 'Rewound checkpoint.', 'success');
+    state.decisions = {};
+    state.suggestions = {};
+    await load();
+  } catch (err) {
+    setMessage(err.message, 'error');
+    await loadCheckpoints();
+  } finally {
+    for (const btn of document.querySelectorAll('button')) btn.disabled = false;
+  }
+}
+
+function choose(id, choice) {
+  state.decisions[id] = { ...(state.decisions[id] || {}), choice };
+  render();
+}
+
+function note(id, value) {
+  state.decisions[id] = { ...(state.decisions[id] || { choice: 'manual' }), note: value };
+}
+
+function renderSuggestion(id) {
+  const entry = state.suggestions[id];
+  if (!entry) return '';
+  if (entry.status === 'loading') {
+    return `<div class="suggestion"><img class="ai-avatar" src="/ai_buddy_avatar.gif" alt="AI buddy" /><div class="suggestion-body"><div class="suggestion-title"><span class="ai-icon">✨</span> AI suggestion</div><div class="status thinking"><span>Thinking</span><span class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span></div></div></div>`;
+  }
+  if (entry.status === 'error') {
+    return `<div class="suggestion error"><img class="ai-avatar" src="/ai_buddy_avatar.gif" alt="AI buddy" /><div class="suggestion-body"><div class="suggestion-title">AI suggestion unavailable</div><div class="suggestion-reason">${esc(entry.error || 'Please choose manually.')}</div></div></div>`;
+  }
+  const suggestion = entry.suggestion;
+  return `<div class="suggestion">
+    <img class="ai-avatar" src="/ai_buddy_avatar.gif" alt="AI buddy" />
+    <div class="suggestion-body">
+      <div class="suggestion-title">AI suggests: ${esc(suggestion.label)}</div>
+      <div class="suggestion-meta">Confidence: ${esc(suggestion.confidence)} · Advisory only; accepting selects the choice but does not apply changes.</div>
+      <div class="suggestion-reason">${esc(suggestion.reason)}</div>
+      <button data-accept-suggestion-id="${esc(id)}">Accept AI suggestion</button>
+    </div>
+  </div>`;
+}
+
+function render() {
+  const selectedCount = Object.keys(state.decisions).length;
+  document.getElementById('subtitle').textContent = `${state.progress?.label || `Step ${state.step}`}: ${state.conflicts.length} conflict${state.conflicts.length === 1 ? '' : 's'} found`;
+  document.getElementById('count').textContent = `${selectedCount}/${state.conflicts.length} selected`;
+  document.getElementById('continueBtn').disabled = selectedCount === 0;
+  document.getElementById('conflicts').innerHTML = state.conflicts.map(conflict => {
+    const decision = state.decisions[conflict.id] || {};
+    const selected = c => decision.choice === c ? 'selected' : '';
+    return `<article class="conflict">
+      <div class="conflict-head">
+        <div><div class="file">${esc(conflict.filePath)}</div><div class="status">Conflict ${conflict.index}</div></div>
+        <div class="choices">
+          <button class="${selected('both')}" data-conflict-id="${esc(conflict.id)}" data-choice="both">Accept both</button>
+          <button class="${selected('manual')}" data-conflict-id="${esc(conflict.id)}" data-choice="manual">Leave manual</button>
+          <button class="ai-btn" data-suggest-id="${esc(conflict.id)}" ${state.suggestions[conflict.id]?.status === 'loading' ? 'disabled' : ''}><span class="ai-icon">✨</span>${state.suggestions[conflict.id]?.status === 'loading' ? 'Thinking…' : 'AI Suggest'}</button>
+        </div>
+      </div>
+      ${renderSuggestion(conflict.id)}
+      <div class="cols">
+        <div class="codebox ${selected('ours')}" data-conflict-id="${esc(conflict.id)}" data-choice="ours" role="button" tabindex="0"><div class="label">Current / ours (${esc(conflict.oursLabel)}) <span class="label-hint">Click to accept</span></div><pre>${esc(conflict.ours.join('\n') || '(empty)')}</pre></div>
+        <div class="codebox ${selected('theirs')}" data-conflict-id="${esc(conflict.id)}" data-choice="theirs" role="button" tabindex="0"><div class="label">Incoming / theirs (${esc(conflict.theirsLabel)}) <span class="label-hint">Click to accept</span></div><pre>${esc(conflict.theirs.join('\n') || '(empty)')}</pre></div>
+      </div>
+      ${(decision.choice === 'both' || decision.choice === 'manual') ? `<div class="note-wrap"><textarea data-note-id="${esc(conflict.id)}" placeholder="Optional note for this choice">${esc(decision.note || '')}</textarea></div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+async function load() {
+  try {
+    const res = await apiFetch('/api/rebase-state');
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    state.conflicts = data.conflicts || [];
+    state.decisions = {};
+    state.suggestions = {};
+    state.progress = data.progress || state.progress;
+    state.step = state.progress?.currentStep || state.step;
+    state.canContinue = Boolean(data.inProgress && (data.unmergedFiles || []).length === 0 && (data.stagedFiles || []).length > 0);
+    document.getElementById('meta').innerHTML = `
+      <span class="pill">Step: ${esc(state.progress?.label || state.step)}</span>
+      <span class="pill">Branch: ${esc(data.branch || 'unknown')}</span>
+      <span class="pill">Commit: ${esc(data.currentCommit || 'unknown')}</span>
+      <span class="pill">Files: ${esc((data.unmergedFiles || []).join(', '))}</span>`;
+    render();
+    await loadCheckpoints();
+  } catch (err) {
+    setMessage(`Failed to load: ${err.message}`, 'error');
+  }
+}
+
+async function requestSuggestion(id) {
+  state.suggestions[id] = { status: 'loading' };
+  render();
+  try {
+    const res = await apiFetch('/api/rebase/suggest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conflictId: id }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'AI suggestion failed');
+    state.suggestions[id] = { status: 'ready', suggestion: data.suggestion };
+  } catch (err) {
+    state.suggestions[id] = { status: 'error', error: err.message || String(err) };
+  }
+  render();
+}
+
+async function continueSelected() {
+  const selectedCount = Object.keys(state.decisions).length;
+  if (selectedCount === 0) return setMessage('Select at least one conflict choice first.', 'error');
+  setMessage('Applying, staging, and continuing…');
+  for (const btn of document.querySelectorAll('button')) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/rebase/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decisions: state.decisions, stage: true, continueRebase: true }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || data.continueError || 'Continue failed');
+    const summary = data.summary || 'Done.';
+    addHistory(summary, 'success');
+    if (data.advancedToConflicts && data.advancedToConflicts.length > 0) {
+      state.decisions = {};
+      state.suggestions = {};
+      state.step += 1;
+      setMessage(`Advanced to next conflict: ${data.advancedToConflicts.join(', ')}`, 'success');
+      setTimeout(async () => {
+        await load();
+        setMessage('Ready for next conflict. Use the checkpoint stepper on the right to review/rewind.', 'status');
+        render();
+      }, 600);
+    } else if (data.finished) {
+      setMessage(`${summary} Closing Rebase Helper…`, 'success');
+      setTimeout(() => window.close(), 1200);
+    } else {
+      state.decisions = {};
+      state.suggestions = {};
+      await load();
+      setMessage(summary, 'success');
+      render();
+    }
+  } catch (err) {
+    addHistory(err.message, 'error', `Step ${state.step} failed`);
+    setMessage(err.message, 'error');
+    render();
+  }
+}
+
+async function continueRebase() {
+  if (!state.canContinue) return setMessage('Apply + stage resolved files before continuing the rebase.', 'error');
+  setMessage('Continuing rebase…');
+  for (const btn of document.querySelectorAll('button')) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/rebase/continue', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || data.continueError || 'Continue rebase failed');
+    const summary = data.summary || 'Rebase continued.';
+    addHistory(summary, 'success');
+    if (data.advancedToConflicts && data.advancedToConflicts.length > 0) {
+      state.decisions = {};
+      state.suggestions = {};
+      state.step += 1;
+      setMessage(`Advanced to next conflict: ${data.advancedToConflicts.join(', ')}`, 'success');
+      setTimeout(async () => {
+        await load();
+        setMessage('Ready for next conflict. Use the checkpoint stepper on the right to review/rewind.', 'status');
+        render();
+      }, 600);
+    } else if (data.finished) {
+      setMessage(`${summary} Closing Rebase Helper…`, 'success');
+      setTimeout(() => window.close(), 1200);
+    } else {
+      await load();
+      setMessage(summary, 'success');
+      render();
+    }
+  } catch (err) {
+    addHistory(err.message, 'error', `Step ${state.step} failed`);
+    setMessage(err.message, 'error');
+    render();
+  }
+}
+
+document.getElementById('conflicts').addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const acceptButton = event.target.closest('button[data-accept-suggestion-id]');
+  if (acceptButton) {
+    const id = acceptButton.dataset.acceptSuggestionId;
+    const suggestion = state.suggestions[id]?.suggestion;
+    if (suggestion?.choice) choose(id, suggestion.choice);
+    return;
+  }
+  const suggestButton = event.target.closest('button[data-suggest-id]');
+  if (suggestButton) {
+    requestSuggestion(suggestButton.dataset.suggestId);
+    return;
+  }
+  const choice = event.target.closest('[data-conflict-id][data-choice]');
+  if (!choice) return;
+  choose(choice.dataset.conflictId, choice.dataset.choice);
+});
+
+document.getElementById('conflicts').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (!(event.target instanceof Element)) return;
+  const choice = event.target.closest('.codebox[data-conflict-id][data-choice]');
+  if (!choice) return;
+  event.preventDefault();
+  choose(choice.dataset.conflictId, choice.dataset.choice);
+});
+
+document.getElementById('conflicts').addEventListener('input', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const textarea = event.target.closest('textarea[data-note-id]');
+  if (!textarea) return;
+  note(textarea.dataset.noteId, textarea.value);
+});
+
+document.getElementById('history').addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest('button[data-rewind-step]');
+  if (!button) return;
+  rewind(button.dataset.rewindStep);
+});
+
+document.getElementById('continueBtn').addEventListener('click', () => continueSelected());
+document.getElementById('exitBtn').addEventListener('click', async () => { await apiFetch('/api/exit', { method:'POST' }); window.close(); });
+load();
+</script>
+</body>
+</html>
